@@ -37,6 +37,7 @@ def _get_r_bridge() -> tuple[Any, Any, Any, Any]:
     from rpy2.robjects.packages import importr
 
     if "get_spec" not in _R_HELPERS:
+        # Freeze fitted parameters into a rugarch spec and extract [AIC, BIC, Shibata, HQIC]
         _R_HELPERS["get_spec"] = robjects.r(
             """function(fitted) {
                 spec <- getspec(fitted)
@@ -74,6 +75,7 @@ def _extract_coef_and_check_stationarity(
     g_q: int,
 ) -> tuple[list[float], list[str], float, float, float]:
     """Extract parameter estimates from a rugarch fit and verify variance stationarity."""
+    # Read fitted parameter vector and parameter names from the rugarch S4 fit slot
     r_coef = fitted_model.slots["fit"].rx2("coef")
     coef_values = [float(val) for val in r_coef]
     raw_names = getattr(r_coef, "names", None)
@@ -92,6 +94,7 @@ def _extract_coef_and_check_stationarity(
     alphas = [val for key, val in named.items() if key.startswith("alpha")]
     betas = [val for key, val in named.items() if key.startswith("beta")]
 
+    # Verify positive variance intercept/weights and covariance stationarity (persistence < 1)
     if "omega" in named and alphas and betas:
         omega = named["omega"]
         alpha_sum = float(sum(alphas))
@@ -124,6 +127,7 @@ def _extract_coef_and_check_stationarity(
 class Model:
     """Wrapper around an R rugarch ARMA-GARCH regime model."""
 
+    # Input regime metadata and pre-training series
     id: int
     raw_input_path: str
     input_ts: pd.Series
@@ -133,6 +137,7 @@ class Model:
     multiplier: float = 1.0
     param_log: list[str] = field(default_factory=list)
 
+    # Fitted ARMA (p, o, q) and GARCH (g_p, g_q) lag orders, coefficients, and R objects
     p: int = field(default=0, init=False)
     o: int = field(default=0, init=False)
     q: int = field(default=0, init=False)
@@ -199,6 +204,7 @@ class Model:
         robjects, _, get_spec_fn, _ = _get_r_bridge()
         model = None
         try:
+            # 1. Build ARMA(p_, q_)-GARCH(garch_param1, garch_param2) spec with sged innovations
             if self.rugarch_lib_instance is None:
                 self.rugarch_lib_instance = _load_r_library(lib_conf)
             spec = self.rugarch_lib_instance.ugarchspec(
@@ -206,6 +212,7 @@ class Model:
                 variance_model=robjects.r(f"list(garchOrder=c({garch_param1},{garch_param2}))"),
                 distribution_model="sged",
             )
+            # 2. Fit on input series keeping 1 out-of-sample step so initial forecast is anchored
             r_data = robjects.FloatVector(np.asarray(current_series, dtype=float))
             model = self.rugarch_lib_instance.ugarchfit(
                 spec=spec,
@@ -213,6 +220,7 @@ class Model:
                 out_sample=1,
             )
 
+            # 3. Validate covariance stationarity and store fixed-parameter spec and fitted S4 model
             coef_values, coef_names, _, _, _ = _extract_coef_and_check_stationarity(
                 model,
                 garch_param1,
@@ -236,6 +244,7 @@ class Model:
         lib_conf: dict[str, Any],
     ) -> tuple[float, list[int] | tuple[int, ...], Any, list[float]]:
         """Return (aic, order, fitted_model, coef) from preconfiguration or parallel grid search."""
+        # Use preconfigured [p, o, q, g_p, g_q] orders directly when p > -1
         if len(self.ARMAGARCH_preconf) == 5 and self.ARMAGARCH_preconf[0] > -1:
             p, _, q, p_g, q_g = self.ARMAGARCH_preconf
             fitted = self.fit(
@@ -248,6 +257,7 @@ class Model:
             )
             return 0.0, list(self.ARMAGARCH_preconf), fitted, list(self.coef)
 
+        # Otherwise evaluate candidate AR orders p across workers and pick the lowest-AIC fit
         p_candidates = list(range(conf["init_p"], conf["pq_rng"] + 1, conf["pq_rng_steps"]))
         n_workers = max(1, min(int(conf.get("n_jobs", conf["pq_rng"])), len(p_candidates)))
         worker_fn = partial(self.param_search, conf, current_series, lib_conf)
@@ -304,6 +314,7 @@ class Model:
             self.rugarch_lib_instance = _load_r_library(lib_conf)
 
         r_data = robjects.FloatVector(np.asarray(current_series, dtype=float))
+        # Evaluate all (q, g_p, g_q) lag combinations for fixed AR order p
         for q, g_p, g_q in itertools.product(
             range(1, conf["pq_rng"] + 1, conf["pq_rng_steps"]),
             range(1, conf["garch_pq_rng"] + 1),
@@ -326,6 +337,7 @@ class Model:
                     g_q,
                 )
                 print(omega, alpha_sum, beta_sum)
+                # Read [AIC, BIC, Shibata, Hannan-Quinn] information criteria
                 info_vals = [float(x) for x in get_infocrit_fn(tmp_mdl)]
                 tmp_aic, tmp_bic, tmp_sic, tmp_hic = info_vals[:4]
                 print(
@@ -375,6 +387,8 @@ class Model:
         if self.rugarch_lib_instance is None:
             self.rugarch_lib_instance = _load_r_library(lib_conf)
 
+        # Condition ugarchsim on the trailing rolling window of pre-returns to bound transients;
+        # unlike deterministic ugarchforecast, ugarchsim draws stochastic innovations (seeded via R)
         window = ts[-roll:] if len(ts) > roll else ts
         r_prereturns = robjects.FloatVector(np.asarray(window, dtype=float))
         simulation = self.rugarch_lib_instance.ugarchsim(

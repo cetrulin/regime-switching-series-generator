@@ -21,6 +21,7 @@ def sigmoid(x: np.ndarray | float) -> np.ndarray | float:
     return 1.0 / (1.0 + np.exp(-x))
 
 
+# Precompute 100-point logistic transition lookup table over [-5, 5]
 _SIGMOID_GRID = np.linspace(-5.0, 5.0, 100)
 _SIGMOID_LUT = sigmoid(_SIGMOID_GRID)
 
@@ -39,6 +40,7 @@ def tsplot(
     """Plot series values, ACF, PACF, QQ, and probability plots across lags."""
     series = y if isinstance(y, pd.Series) else pd.Series(y)
     with plt.style.context(style):
+        # Arrange time-series, ACF, PACF, QQ, and probability subplots on a 3x2 grid
         fig = plt.figure(figsize=figsize)
         layout = (3, 2)
         ts_ax = plt.subplot2grid(layout, (0, 0), colspan=2)
@@ -69,6 +71,7 @@ def plot_results(simulations: pd.Series | np.ndarray | Sequence[float]) -> None:
     """Plot generated simulation trajectories and their terminal distribution."""
     arr = np.asarray(simulations, dtype=float)
     if arr.ndim == 3:
+        # Plot multi-path 3D simulation array and histogram of terminal prices
         lines = plt.plot(arr[-1, :, :].T, color="blue", alpha=0.01)
         if lines:
             lines[0].set_label("Simulated paths")
@@ -83,6 +86,7 @@ def plot_results(simulations: pd.Series | np.ndarray | Sequence[float]) -> None:
         plt.close()
         return
 
+    # Plot 1D generated series and histogram of simulated values
     flat = arr.ravel()
     plt.plot(flat, color="blue", alpha=0.8, label="Simulated series")
     plt.show()
@@ -104,6 +108,7 @@ def prepare_raw_series(mode: str, ts: pd.DataFrame) -> pd.Series:
     scaler = MinMaxScaler().fit(ts)
     print(f"Min: {scaler.data_min_[0]}, Max: {scaler.data_max_[0]}")
 
+    # Compute log-returns for 'returns' mode or [0, 1] min-max scaling for 'prices' mode
     if mode == "returns":
         transformed = pd.DataFrame(np.log(ts / ts.shift(1))).reset_index(drop=True)
     else:
@@ -118,6 +123,7 @@ def reconstruct(
     init_val: float,
 ) -> pd.Series | pd.DataFrame | np.ndarray:
     """Reconstruct price levels from log-returns anchored at init_val."""
+    # Invert cumulative log-returns back to price levels anchored at init_val
     if isinstance(ts, (pd.Series, pd.DataFrame)):
         return init_val * np.exp(ts.cumsum())
     return init_val * np.exp(np.cumsum(ts))
@@ -134,8 +140,10 @@ def add_noise(
 
     arr = np.asarray(ts, dtype=float)
     n_obs = len(arr)
+    # Convert noise ratio to signal-to-noise ratio (e.g. SNR = 0.4879 for noise_level = 0.05)
     snr = 10.0 * np.log(1.0 + noise_level)
 
+    # Draw N standard normal Gaussian innovations
     if rng is None:
         r = np.random.randn(1, n_obs)
     elif isinstance(rng, np.random.RandomState):
@@ -143,11 +151,14 @@ def add_noise(
     else:
         r = rng.standard_normal((1, n_obs))
 
+    # 1. Multiplicative Gaussian noise proportional to signal magnitude
     ts_n1 = pd.Series((arr + (noise_level * r) * arr)[0])
+    # 2. Additive white Gaussian noise scaled by SNR
     ts_n2 = pd.Series((arr + np.sqrt(10.0 ** (-snr / 10.0)) * r)[0])
     return ts_n1, ts_n2
 
 
+# Non-daemonic worker pool wrapper so fit_models workers can spawn inner parameter-search pools
 class NoDaemonProcess(multiprocessing.Process):
     """Process subclass that permits nested worker pools during grid search."""
 
