@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proteus-series-generator"
+version = "1.1.0"
+description = "ProteuS: A semi-synthetic regime-switching financial time-series generator"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Andres L. Suarez-Cetrulo"},
+]
+dependencies = [
+    "numpy>=1.26.4,<3.0.0",
+    "scipy>=1.13.0,<2.0.0",
+    "pandas>=2.2.2,<3.0.0",
+    "statsmodels>=0.14.2,<1.0.0",
+    "matplotlib>=3.8.4,<4.0.0",
+    "scikit-learn>=1.5.0,<2.0.0",
+    "PyYAML>=6.0.2,<7.0.0",
+    # rpy2 3.6+ requires R >= 4.5 (R_getVar); 3.5.x supports R 4.0-4.4+
+    "rpy2>=3.5.16,<3.6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "poethepoet>=0.27.0",
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "RUF"]
+
+[tool.poe.tasks]
+lint = [
+    {cmd = "ruff check src tests"},
+    {cmd = "ruff format --check src tests"},
+]
+test = "pytest"

@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use ProteuS in your research, please cite the paper below."
+title: "ProteuS: A Regime Switching Time-series Generator"
+version: "1.1.0"
+type: software
+license: Apache-2.0
+repository-code: "https://github.com/cetrulin/regime-switching-series-generator"
+authors:
+  - family-names: "Suarez-Cetrulo"
+    given-names: "Andres L."
+preferred-citation:
+  type: article
+  title: "ProteuS: A Generative Approach for Simulating Concept Drift in Financial Markets"
+  authors:
+    - family-names: "Suarez-Cetrulo"
+      given-names: "Andres L."
+    - family-names: "Cervantes"
+      given-names: "Alejandro"
+    - family-names: "Quintana"
+      given-names: "David"
+  journal: "arXiv preprint arXiv:2509.11844"
+  year: 2025
+  doi: "10.48550/arXiv.2509.11844"
+  url: "https://arxiv.org/abs/2509.11844"
+references:
+  - type: thesis
+    title: "Adaptive Algorithms For Classification On High-Frequency Data Streams: Application To Finance"
+    authors:
+      - family-names: "Suarez-Cetrulo"
+        given-names: "Andres L."
+    institution:
+      name: "Universidad Carlos III de Madrid"
+    year: 2022
+    thesis-type: "PhD thesis"
+    url: "https://hdl.handle.net/10016/35821"
