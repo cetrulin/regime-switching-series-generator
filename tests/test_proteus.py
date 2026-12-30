@@ -250,6 +250,22 @@ def test_switching_process_and_export_with_stub_models(
     assert len(exported) == 120
 
 
+def test_prepare_and_export_disambiguates_same_second_collision(tmp_path: Path) -> None:
+    gen.timestamp = 1700001234
+    cols = ["n_row", "ts", "ret_ts", "ts_n1_pre", "ts_n2_pre", "ts_n1_post", "ts_n2_post"]
+    rc = pd.DataFrame({"n_row": [0, 1, 2]})
+    ts = pd.Series([0.001, -0.002, 0.003])
+    out_cfg = {"path": str(tmp_path), "ts_name": "timeseries_created_", "cols": cols}
+    params = {"white_noise_level": 0.05}
+
+    first = gen.prepare_and_export(params, out_cfg, rc, ts, reconstruction_price=100.0)
+    second = gen.prepare_and_export(params, out_cfg, rc, ts, reconstruction_price=100.0)
+
+    assert first.name == "timeseries_created_1700001234.csv"
+    assert second.name == "timeseries_created_1700001234_1.csv"
+    assert first.exists() and second.exists()
+
+
 @pytest.mark.skipif(not _has_rugarch(), reason="R with rugarch is required for rpy2 integration")
 def test_end_to_end_rugarch_compute_reproducibility(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"

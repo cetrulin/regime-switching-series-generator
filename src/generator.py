@@ -557,6 +557,11 @@ def prepare_and_export(
     out_dir.mkdir(parents=True, exist_ok=True)
     suffix = _current_timestamp() if export_timestamp is None else export_timestamp
     out_path = out_dir / f"{output_format['ts_name']}{suffix}.csv"
+    if export_timestamp is None and out_path.exists():
+        collision_idx = 1
+        while (out_dir / f"{output_format['ts_name']}{suffix}_{collision_idx}.csv").exists():
+            collision_idx += 1
+        out_path = out_dir / f"{output_format['ts_name']}{suffix}_{collision_idx}.csv"
     rc[output_format["cols"]].to_csv(out_path, index=False)
     return out_path
 
