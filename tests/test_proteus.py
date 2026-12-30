@@ -250,8 +250,11 @@ def test_switching_process_and_export_with_stub_models(
     assert len(exported) == 120
 
 
-def test_prepare_and_export_disambiguates_same_second_collision(tmp_path: Path) -> None:
-    gen.timestamp = 1700001234
+def test_prepare_and_export_disambiguates_same_second_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gen, "timestamp", 1700001234)
     cols = ["n_row", "ts", "ret_ts", "ts_n1_pre", "ts_n2_pre", "ts_n1_post", "ts_n2_post"]
     rc = pd.DataFrame({"n_row": [0, 1, 2]})
     ts = pd.Series([0.001, -0.002, 0.003])
@@ -267,7 +270,11 @@ def test_prepare_and_export_disambiguates_same_second_collision(tmp_path: Path) 
 
 
 @pytest.mark.skipif(not _has_rugarch(), reason="R with rugarch is required for rpy2 integration")
-def test_end_to_end_rugarch_compute_reproducibility(tmp_path: Path) -> None:
+def test_end_to_end_rugarch_compute_reproducibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
     data_dir = tmp_path / "data"
     out_dir_a = tmp_path / "out_a"
     out_dir_b = tmp_path / "out_b"

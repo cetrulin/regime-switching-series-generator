@@ -25,6 +25,8 @@ pip install -e ".[dev]"
 ## Usage
 
 1. Place the input CSV datasets referenced by `input.files` into `data/` (or point `config.yaml` to your own CSV files and `sim_col` / `index_col` columns).
+   - Each CSV only needs an index column (`input.index_col`, default `datetime`) and a numeric price column (`input.sim_col`, default `close`), for example `datetime,close`.
+   - The four 1-minute ETF slices referenced as templates in `config.yaml` (`SPY`, `PFF`, `VNQ`, and `BWX`) were extracted from commercial intraday market data whose provider license does not permit redistribution in this repository; supply your own market or synthetic price CSVs with the same column schema.
 2. Review `config.yaml`:
    - `params`: stream length (`periods`), number of generated streams (`simulations`), transition weighting (`w_func`: `'sig'` or `'linear'`), white-noise ratio (`white_noise_level`), and either a scheduled `transition_map` (`use_transition_map: True`) or stochastic drift probabilities (`switching_probability`, `abrupt_drift_prob`, `gradual_drift_sharpness`, `abrupt_drift_sharpness`).
    - `input.files`: list of `[model_id, csv_filename, [p, d, q, garch_p, garch_q], selection_prob, multiplier]`. Set `p` to `-1` (for example `[-1, 0, 1, 1, 1]`) to search ARMA-GARCH orders by AIC.
