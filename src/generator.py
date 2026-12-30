@@ -55,6 +55,7 @@ def parse_yaml(
     config_path: str | os.PathLike[str] = "config.yaml",
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], bool]:
     """Load configuration sections from a YAML file."""
+    # Read YAML configuration sections
     with Path(config_path).open("r", encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
 
@@ -75,6 +76,7 @@ def instantiate_model(
     file_config: Sequence[Any],
 ) -> tuple[Model, str]:
     """Load one input CSV series and build its uncalibrated Model wrapper."""
+    # 1. Read input CSV dataset for this regime model
     print(file_config)
     counter, file_entry, preconf, prob, multiplier = file_config
     csv_path = _resolve_input_file(config.get("path"), str(file_entry))
@@ -88,6 +90,7 @@ def instantiate_model(
         )
     df.set_index(keys=index_col, drop=True, inplace=True)
 
+    # 2. Extract target price column and percentage returns for optional inspection plots
     raw_series = df[[config["sim_col"]]]
     raw_returns_series = 100.0 * raw_series.pct_change()
 
@@ -96,6 +99,7 @@ def instantiate_model(
         gutils.plot_input(raw_series, "Prices")
         gutils.plot_input(raw_returns_series, "Returns")
 
+    # 3. Build Model wrapper (log-returns or scaled prices) anchored at the final training price
     mdl = Model(
         id=int(counter),
         raw_input_path=csv_path,
@@ -115,6 +119,7 @@ def instantiate_models(
     n_jobs: int | None = None,
 ) -> dict[str, Model]:
     """Load all configured pre-training series into a dictionary keyed by fitted_<id>."""
+    # Load pre-training time series across configured regime files
     logging.info("Load models...")
     files = input_data_config["files"]
     worker_fn = partial(instantiate_model, input_data_config, show_plt)
@@ -139,6 +144,7 @@ def get_best_arma_parameters(
     best_mdl: Any = None
     series_arr = np.asarray(ts, dtype=float)
 
+    # Explore ARIMA(p, d, q) lag combinations (with d=0 for stationary ARMA pre-selection)
     for p_order in range(1, config["pq_rng"] + 1):
         for d_order in range(config["d_rng"]):
             for q_order in range(1, config["pq_rng"] + 1):
@@ -171,6 +177,7 @@ def fit_model(
 
     param_search_mode = tool_params.get("param_search")
     if param_search_mode == "ARMA":
+        # 1. Select ARMA orders via statsmodels AIC search, then fit GARCH variance on input_ts
         _, arma_order, arma_model = get_best_arma_parameters(
             ts=list(current_model.input_ts),
             config=tool_params,
@@ -191,9 +198,11 @@ def fit_model(
 
         logging.info(f"Start fitting process for {current_model.id}")
         current_model.fit(current_model.input_ts, armagarch_lib, current_model.p, current_model.q)
+        # Clear embedded R package handle so the Model object remains picklable across processes
         current_model.rugarch_lib_instance = None
 
     elif param_search_mode == "ARMA_GARCH":
+        # 2. Load preconfigured orders or search full ARMA-GARCH lag orders via rugarch
         best_aic, best_order, _, best_coef = current_model.get_best(
             current_model.input_ts,
             tool_params,
@@ -213,6 +222,7 @@ def fit_model(
         )
         logging.info(f"BEST CONFIG MODEL {current_model.id} {current_model.raw_input_path}:")
         logging.info(f"model {current_model.id} -> aic: {best_aic:6.5f} | order: {best_order}")
+        # Clear embedded R package handle so the Model object remains picklable across processes
         current_model.rugarch_lib_instance = None
         print(f"BEST CONFIG MODEL {current_model.id}:")
         print(f"model {current_model.id} -> aic: {best_aic:6.5f} | order: {best_order}")
@@ -267,6 +277,7 @@ def fit_models(
 
 def update_weights(w: tuple[float, float], switch_sharpness: float) -> tuple[float, float]:
     """Step transition weights (old_weight, new_weight) by switch_sharpness within [0, 1]."""
+    # Enforce minimum transition step size so gradual switches always terminate
     min_sp = 0.0002
     if switch_sharpness < min_sp:
         print(f"Minimum switch abrupcy is {min_sp}, so this is the value being used. ")
@@ -274,6 +285,7 @@ def update_weights(w: tuple[float, float], switch_sharpness: float) -> tuple[flo
 
     w_old = w[0] - switch_sharpness
     w_new = w[1] + switch_sharpness
+    # Clamp updated weights to [0, 1]
     return (0 if w_old <= 0 else w_old, 1 if w_new >= 1 else w_new)
 
 
@@ -283,6 +295,7 @@ def reset_weights() -> tuple[int, int]:
 
 
 def _sigmoid_weights(w_old: float) -> tuple[float, float]:
+    # Map linear old-regime weight onto the 100-point logistic transition lookup table
     lut = gutils._SIGMOID_LUT
     idx = min(max(int(w_old * 100), 0), len(lut) - 1)
     sw_old = float(lut[idx])
@@ -331,6 +344,7 @@ def start_switch(
     conf["defined_drift_sharpness"] = None
 
     if conf["use_transition_map"]:
+        # Predefined schedule: trigger transition when counter matches a transition_map entry
         switch_shp = (
             conf["gradual_drift_sharpness"],
             conf["abrupt_drift_sharpness"],
@@ -349,6 +363,7 @@ def start_switch(
                 return Switch.NONE, switch_shp, conf, None
         return Switch.NONE, switch_shp, conf, None
 
+    # Stochastic mode: sample whether a random abrupt or gradual drift starts at this step
     new_switch_type = random_switch(conf["switching_probability"], conf["abrupt_drift_prob"])
     switch_shp_list = [
         conf["gradual_drift_sharpness"],
@@ -386,12 +401,14 @@ def switching_process(
     log_dir: str | os.PathLike[str] = "logs",
 ) -> tuple[pd.Series, pd.DataFrame]:
     """Simulate a regime-switching return series and its transition event log."""
+    # Seed Python, NumPy, and R RNGs when deterministic execution is requested
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
         if any(mdl.ARMAGARCHfitted is not None for mdl in models.values()):
             set_r_seed(seed)
 
+    # Initialize transition state and start with regime 1 as the initial active model
     switch_type = Switch.NONE
     no_switch = (Switch.NONE, None, tool_params, None)
     use_sig_w = tool_params["w_func"] == "sig"
@@ -399,6 +416,7 @@ def switching_process(
     current_model = models[f"{MODEL_DICT_NAMES}1"]
     new_model: Model | None = None
 
+    # Initialize generated return series, regime-change event log, and (old, new) blend weights
     ts: list[float] = []
     rc: list[dict[str, Any]] = []
     w: tuple[float, float] = reset_weights()
@@ -419,6 +437,7 @@ def switching_process(
     periods = int(tool_params["periods"])
 
     while it_counter < periods:
+        # 1. Check whether a new switch starts (blocked during active switches or min_model_len)
         n_steps = 1
         if 0.0 < w[1] < 1.0 or state_counter <= tool_params["min_model_len"]:
             new_switch_type, new_switch_shp, tool_params, switch_to = no_switch
@@ -428,6 +447,7 @@ def switching_process(
                 tool_params,
             )
 
+        # Under transition_map outside an active switch, jump n_steps to the next scheduled drift
         if tool_params["use_transition_map"] and w[0] == 1 and new_switch_type.value < 0:
             next_drift = get_next_switch(it_counter, tool_params)
             next_fcst_horizon = next_drift if 0 <= it_counter < next_drift else periods
@@ -445,6 +465,7 @@ def switching_process(
             n_steps,
         )
 
+        # 2. On switch onset, select the incoming regime model and step weights from (1, 0)
         if new_switch_type.value >= 0 and new_switch_shp is not None:
             switch_type = new_switch_type
             switch_shp = new_switch_shp
@@ -459,6 +480,7 @@ def switching_process(
             w = update_weights(w=reset_weights(), switch_sharpness=sharpness_val)
             sig_w = _sigmoid_weights(w[0])
 
+        # 3. Record step-level regime event metadata and verify blend weights sum to 1
         active_weights = sig_w if use_sig_w else w
         rc.append(
             get_event_dict(
@@ -473,6 +495,7 @@ def switching_process(
         )
         assert np.isclose(active_weights[0] + active_weights[1], 1.0)
 
+        # 4. During an active switch (0 < w_new < 1), simulate 1 step from incoming model and blend
         if 0.0 < w[1] < 1.0 and new_model is not None:
             prereturns_source = (
                 list(new_model.input_ts)
@@ -494,6 +517,7 @@ def switching_process(
             w = update_weights(w, float(switch_shp[switch_type.value]))
             sig_w = _sigmoid_weights(w[0])
 
+            # Promote incoming model to active once transition weight reaches 1
             if w[1] == 1:
                 current_model = new_model
                 new_model = None
@@ -502,6 +526,7 @@ def switching_process(
                 sig_w = reset_weights()
                 switch_type = Switch.NONE
 
+                # Save diagnostic return and reconstructed-price plots at switch completion
                 log_dir_path.mkdir(parents=True, exist_ok=True)
                 tsa = pd.DataFrame(ts)
                 tsa.plot()
@@ -512,6 +537,7 @@ def switching_process(
                 plt.savefig(log_dir_path / f"output_price_{run_ts}.png")
                 plt.close()
         else:
+            # 5. Outside transitions, append the active model's single- or multi-step simulation
             scaled_forecast = old_model_forecast * current_model.multiplier
             for idx, om_fcst_pos in enumerate(scaled_forecast, start=1):
                 ts.append(float(om_fcst_pos))
@@ -542,17 +568,21 @@ def prepare_and_export(
     rc = rc.copy()
     rc["ret_ts"] = ts.to_numpy() if isinstance(ts, pd.Series) else ts
 
+    # 1. Inject multiplicative Gaussian and additive SNR noise over log-returns (pre-reconstruction)
     noise_level = float(global_params["white_noise_level"])
     ts_gn_pre, ts_snr_pre = gutils.add_noise(noise_level, list(rc["ret_ts"]))
 
+    # 2. Reconstruct clean and pre-noise price trajectories from log-returns
     rc["ts"] = gutils.reconstruct(ts, init_val=reconstruction_price)
     rc["ts_n1_pre"] = gutils.reconstruct(ts_gn_pre, init_val=reconstruction_price)
     rc["ts_n2_pre"] = gutils.reconstruct(ts_snr_pre, init_val=reconstruction_price)
 
+    # 3. Inject multiplicative Gaussian and additive SNR noise over prices (post-reconstruction)
     ts_gn_post, ts_snr_post = gutils.add_noise(noise_level, list(rc["ts"]))
     rc["ts_n1_post"] = ts_gn_post
     rc["ts_n2_post"] = ts_snr_post
 
+    # 4. Export simulated series and regime-change log to CSV (avoiding same-second overwrites)
     out_dir = Path(str(output_format["path"]).replace("\\", "/"))
     out_dir.mkdir(parents=True, exist_ok=True)
     suffix = _current_timestamp() if export_timestamp is None else export_timestamp
@@ -577,11 +607,13 @@ def compute(
     if timestamp is None:
         set_globals()
 
+    # 0. Load configuration from YAML
     input_data_config, global_params, output_format, armagarch_lib, plt_flag = parse_yaml(
         config_path=config_path
     )
     effective_seed = seed if seed is not None else global_params.get("seed")
 
+    # 1. Load pre-training series and calibrate one ARMA-GARCH model per market regime
     models_dict = fit_models(
         series_dict=instantiate_models(
             input_data_config=input_data_config,
@@ -598,11 +630,13 @@ def compute(
     initial_log = log_filename
     n_simulations = int(global_params["simulations"])
 
+    # 2. Generate the requested number of regime-switching streams from the fitted models
     for it in range(n_simulations):
         iter_seed = None if effective_seed is None else int(effective_seed) + it
         try:
             print(f"[START] - Iteration - {it} - for output_{_current_timestamp()}.log")
             logging.info(f"Iteration {it} - Fitting and config in initial log: {initial_log}")
+            # 3. Simulate regime-switching log-returns and transition events
             ts, rc = switching_process(
                 tool_params=global_params,
                 models=models_dict,
@@ -612,13 +646,16 @@ def compute(
                 seed=iter_seed,
             )
 
+            # 4. Optionally plot generated return series
             if plt_flag:
                 gutils.plot_results(ts)
 
+            # 5. Forward-fill sparse multi-step transition-map event rows across all periods
             rc.index = rc["n_row"].astype(int)
             rc = rc.reindex(range(int(global_params["periods"]))).ffill()
             rc["n_row"] = np.arange(len(rc))
 
+            # 6. Reconstruct prices, add pre/post noise variants, and export CSV
             out_csv = prepare_and_export(
                 global_params,
                 output_format,
@@ -632,6 +669,7 @@ def compute(
             print(f"[CRASHED] - Iteration - {it} - for output_{_current_timestamp()}.log")
             print(exc)
 
+        # Rotate file logger for the next simulation iteration
         set_globals()
 
     return exported_files
