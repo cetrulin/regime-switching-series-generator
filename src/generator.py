@@ -1,19 +1,32 @@
-import pandas as pd
-import numpy as np
-import os
-import yaml
-import random
-from enum import Enum
-import statsmodels.tsa.api as smt
+from __future__ import annotations
+
+import argparse
+import calendar
 import logging
 import multiprocessing
-from functools import partial
-from src import generator_utils as gutils
-from src.model import Model
-from matplotlib import pyplot as plt
-import calendar
+import os
+import random
 import time
-MODEL_DICT_NAMES = 'fitted_'
+from collections.abc import Sequence
+from enum import Enum
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import statsmodels.tsa.api as smt
+import yaml
+from matplotlib import pyplot as plt
+
+from src import generator_utils as gutils
+from src.model import Model, set_r_seed
+
+MODEL_DICT_NAMES = "fitted_"
+
+timestamp: int | None = None
+log_filename: str | None = None
+file_handler: logging.FileHandler | None = None
 
 
 class Switch(Enum):
@@ -23,643 +36,660 @@ class Switch(Enum):
     PREDEFINED = 2
 
 
-def parse_yaml():
-    """ This function parses the config file and returns options, paths, etc."""
-    # Read YAML file
-    with open("config.yaml", 'r') as stream:
-        config = yaml.safe_load(stream)
-        input_data_config = config['input']
-        global_params = config['params']
-        out_format = config['output']
-        plot = config['plot']
-        armagarch_lib = {'lib': 'rugarch', 'env': config['env']['r_libs_path']}
-        print(config)
-        logging.info(config)
+def _current_timestamp() -> int:
+    return timestamp if timestamp is not None else calendar.timegm(time.gmtime())
 
+
+def _resolve_input_file(base_path: str | None, file_entry: str) -> str:
+    """Resolve a dataset path across POSIX and Windows path separators."""
+    candidate = Path(file_entry)
+    if candidate.is_absolute() or candidate.exists():
+        return str(candidate)
+    normalized_base = (base_path or "").replace("\\", "/")
+    normalized_file = file_entry.replace("\\", "/")
+    joined = Path(normalized_base) / normalized_file if normalized_base else Path(normalized_file)
+    return str(joined)
+
+
+def parse_yaml(
+    config_path: str | os.PathLike[str] = "config.yaml",
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], bool]:
+    """Load configuration sections from a YAML file."""
+    with Path(config_path).open("r", encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+
+    input_data_config = config["input"]
+    global_params = config["params"]
+    out_format = config["output"]
+    plot = bool(config.get("plot", False))
+    r_libs_path = (config.get("env") or {}).get("r_libs_path")
+    armagarch_lib = {"lib": "rugarch", "env": r_libs_path}
+    print(config)
+    logging.info(config)
     return input_data_config, global_params, out_format, armagarch_lib, plot
 
 
-def instantiate_model(config, show_plt, file_config):
-    """
-    This handles each thread in 'instantiate_models'
-    :param config: from YAML file
-    :param show_plt: plot series?
-    :param file_config: list of ids, files and probabilities.
-    :return: model and desc tuple
-    """
-    # 1. Read dataset for model
+def instantiate_model(
+    config: dict[str, Any],
+    show_plt: bool,
+    file_config: Sequence[Any],
+) -> tuple[Model, str]:
+    """Load one input CSV series and build its uncalibrated Model wrapper."""
     print(file_config)
-    counter, file, preconf, prob, multiplier = file_config
-    df = pd.read_csv(os.path.join(config['path'], file), sep=config['sep'])  # , header=None)
-    # df.columns = config['cols']
-    try:
-        df.set_index(keys=config['index_col'], drop=True, inplace=True)
-    except Exception as e:
-        print(e)
-        print(df.head())
-        df.set_index(keys=config['index_col'], drop=True, inplace=True)
-    # 2. Clean nulls and select series
-    raw_series = df[[config['sim_col']]]  # .dropna()
-    raw_returns_series = 100 * df[[config['sim_col']]].pct_change()  # .dropna()
-    # the returns later are calculated in a different way and they use log scale
+    counter, file_entry, preconf, prob, multiplier = file_config
+    csv_path = _resolve_input_file(config.get("path"), str(file_entry))
+    df = pd.read_csv(csv_path, sep=config["sep"])
 
-    # Plot initial df and returns
+    index_col = config["index_col"]
+    if index_col not in df.columns:
+        raise KeyError(
+            f"Configured index_col {index_col!r} not found in {csv_path}; "
+            f"available columns: {list(df.columns)}"
+        )
+    df.set_index(keys=index_col, drop=True, inplace=True)
+
+    raw_series = df[[config["sim_col"]]]
+    raw_returns_series = 100.0 * raw_series.pct_change()
+
     if show_plt:
-        gutils.plot_input(df, 'Raw dataset')
-        gutils.plot_input(raw_series, 'Prices')
-        gutils.plot_input(raw_returns_series, 'Returns')
+        gutils.plot_input(df, "Raw dataset")
+        gutils.plot_input(raw_series, "Prices")
+        gutils.plot_input(raw_returns_series, "Returns")
 
-    # 3. Prepare Model and return it to be added to a dictionary
-    mdl = Model(id=counter, raw_input_path=os.path.join(config['path'], file),
-                input_ts=gutils.prepare_raw_series(config['parsing_mode'], raw_series),
-                param_log=[],
-                rec_price=list(raw_series[config['sim_col']])[-1],  # last fitting price will be used for reconstruction
-                probability=prob,
-                multiplier=multiplier,
-                ARMAGARCH_preconf=preconf)
-    # mdl.set_log(logging)
-    return mdl,  f'{MODEL_DICT_NAMES}{counter}'
-
-
-def instantiate_models(input_data_config: dict(), show_plt: bool = True):
-    """
-    This function loads the initial series to feed them to models.
-    :param config: from YAML file
-    :param show_plt: plot series?
-    :return: dict of series
-    """
-    # Load raw time series for the pre-training of the models
-    logging.info('Load models...')
-    pool = multiprocessing.Pool(len(input_data_config['files']))  # gutils.MyPool(1)
-    mapped = pool.map(partial(instantiate_model, input_data_config, show_plt), input_data_config['files'])
-    series_dict = dict(map(reversed, tuple(mapped)))
-    return series_dict
+    mdl = Model(
+        id=int(counter),
+        raw_input_path=csv_path,
+        input_ts=gutils.prepare_raw_series(config["parsing_mode"], raw_series),
+        param_log=[],
+        rec_price=float(raw_series[config["sim_col"]].iloc[-1]),
+        probability=float(prob),
+        multiplier=float(multiplier),
+        ARMAGARCH_preconf=list(preconf),
+    )
+    return mdl, f"{MODEL_DICT_NAMES}{counter}"
 
 
-def get_best_arma_parameters(ts: list(), config: dict()):
-    """
-    If selected, this list returns the best ARMA model for the current pre-training period.
-    Cos and ARMA-GARCH(1,1) may be good enough:
-        https://stats.stackexchange.com/questions/175400/optimal-lag-order-selection-for-a-garch-model
-    @:param TS: time series of returns used for pre-training
-    """
+def instantiate_models(
+    input_data_config: dict[str, Any],
+    show_plt: bool = True,
+    n_jobs: int | None = None,
+) -> dict[str, Model]:
+    """Load all configured pre-training series into a dictionary keyed by fitted_<id>."""
+    logging.info("Load models...")
+    files = input_data_config["files"]
+    worker_fn = partial(instantiate_model, input_data_config, show_plt)
+    workers = 1 if show_plt else (len(files) if n_jobs is None else max(1, min(n_jobs, len(files))))
+
+    if workers == 1 or len(files) <= 1:
+        mapped = [worker_fn(entry) for entry in files]
+    else:
+        with multiprocessing.Pool(processes=workers) as pool:
+            mapped = pool.map(worker_fn, files)
+
+    return {name: mdl for mdl, name in mapped}
+
+
+def get_best_arma_parameters(
+    ts: Sequence[float] | pd.Series,
+    config: dict[str, Any],
+) -> tuple[float, tuple[int, int, int] | None, Any]:
+    """Grid-search ARIMA(p, d, q) orders without trend by AIC using statsmodels."""
     best_aic = np.inf
-    best_order = None
-    best_mdl = None
+    best_order: tuple[int, int, int] | None = None
+    best_mdl: Any = None
+    series_arr = np.asarray(ts, dtype=float)
 
-    for i in range(1, config['pq_rng'] + 1):   # [0,1,2,3,4]
-        for d in range(config['d_rng']):  # [0] # we'll use arma-garch, so not d (= 0)
-            for j in range(1, config['pq_rng'] + 1):
+    for p_order in range(1, config["pq_rng"] + 1):
+        for d_order in range(config["d_rng"]):
+            for q_order in range(1, config["pq_rng"] + 1):
                 try:
-                    tmp_mdl = smt.ARIMA(ts, order=(i, d, j)).fit(
-                        method='mle', trend='nc'
-                    )
-                    tmp_aic = tmp_mdl.aic
-                    if tmp_aic < best_aic:
-                        best_aic = tmp_aic
-                        best_order = (i, d, j)
+                    tmp_mdl = smt.ARIMA(
+                        series_arr,
+                        order=(p_order, d_order, q_order),
+                        trend="n",
+                    ).fit()
+                    if np.isfinite(tmp_mdl.aic) and tmp_mdl.aic < best_aic:
+                        best_aic = float(tmp_mdl.aic)
+                        best_order = (p_order, d_order, q_order)
                         best_mdl = tmp_mdl
-                except:
+                except Exception:
                     continue
-    print('aic: {:6.5f} | order: {}'.format(best_aic, best_order))
+
+    print(f"aic: {best_aic:6.5f} | order: {best_order}")
     return best_aic, best_order, best_mdl
 
 
-def fit_model(show_plt: bool, tool_params: dict(), armagarch_lib: dict(), series_model):
-    """
-    This handles each thread in 'fit_models'
-    :param tool_params: YAML dict with model params
-    :param armagarch_lib: library name and environment paths to load an R library for ARMA-GARCH
-    :param show_plt: plot series?
-    :param series_model: list of series as an object of Model.
-    :return: fitted model and description to be added to dictionary
-    """
+def fit_model(
+    show_plt: bool,
+    tool_params: dict[str, Any],
+    armagarch_lib: dict[str, Any],
+    series_model: tuple[str, Model],
+) -> tuple[Model, str]:
+    """Select or load lag orders and fit one regime ARMA-GARCH model."""
     name_series, current_model = series_model
-    print(f'fitting model for {name_series} {current_model.id}: {current_model.raw_input_path}')
+    print(f"fitting model for {name_series} {current_model.id}: {current_model.raw_input_path}")
 
-    # logging.info(f'\n\n 1. Setting ARMAGARCH library for model {current_model.id}')
-    if tool_params['param_search'] == 'ARMA':
-        _, ARMA_order, ARMA_model = get_best_arma_parameters(ts=list(current_model.input_ts), config=tool_params)  #
-        # ARMA_order = (4, 0, 4)
+    param_search_mode = tool_params.get("param_search")
+    if param_search_mode == "ARMA":
+        _, arma_order, arma_model = get_best_arma_parameters(
+            ts=list(current_model.input_ts),
+            config=tool_params,
+        )
+        if arma_order is None or arma_model is None:
+            raise RuntimeError(
+                f"No valid ARMA order converged for model {current_model.id} "
+                f"within pq_rng={tool_params['pq_rng']}, d_rng={tool_params['d_rng']}."
+            )
         print(current_model.id)
-        print('Best parameters are: ')
-        current_model.set_lags(ARMA_order[0], ARMA_order[1], ARMA_order[2])
-        print(f'{current_model.get_lags()}')
+        print("Best parameters are: ")
+        current_model.set_lags(arma_order[0], arma_order[1], arma_order[2])
+        print(f"{current_model.get_lags()}")
 
         if show_plt:
-            gutils.tsplot(ARMA_order.resid, lags=30)
-            gutils.tsplot(ARMA_order.resid ** 2, lags=30)
+            gutils.tsplot(arma_model.resid, lags=30)
+            gutils.tsplot(arma_model.resid**2, lags=30)
 
-        logging.info(f'\n\n 2. Start fitting process for {current_model.id}')
-
-        # Now we can fit the arch model using the best fit ARIMA model parameters. 'o' not in ARMAGARCH
+        logging.info(f"Start fitting process for {current_model.id}")
         current_model.fit(current_model.input_ts, armagarch_lib, current_model.p, current_model.q)
+        current_model.rugarch_lib_instance = None
 
-    elif tool_params['param_search'] == 'ARMA_GARCH':
-        best_aic, best_order, best_model, best_coef = \
-            current_model.get_best(current_model.input_ts, tool_params, armagarch_lib)
-        # print(f'best coefficients are: {best_coef}')
+    elif param_search_mode == "ARMA_GARCH":
+        best_aic, best_order, _, best_coef = current_model.get_best(
+            current_model.input_ts,
+            tool_params,
+            armagarch_lib,
+        )
+        if best_order is None:
+            raise RuntimeError(f"No valid ARMA-GARCH order converged for model {current_model.id}.")
         current_model.set_lags(*best_order)
         current_model.set_coef(best_coef)
-        # current_model.set_spec_from_model(best_model)  # this crashes for some reason
-        current_model.fit(current_model.input_ts, armagarch_lib,
-                          current_model.p, current_model.q, current_model.g_p, current_model.g_q)  # not needed
-        logging.info(f'BEST CONFIG MODEL {current_model.id} {current_model.raw_input_path}:')
-        logging.info('model {} -> aic: {:6.5f} | order: {}'.format(current_model.id, best_aic, best_order))
-        current_model.rugarch_lib_instance = None    #  So it can be pickled
-         # print('log is:')
-        print(f'BEST CONFIG MODEL {current_model.id}:')
-        print('model {} -> aic: {:6.5f} | order: {}'.format(current_model.id, best_aic, best_order))
-        # if len(current_model.param_log) > 0:
-        #     # TODO: see how to fix param_log.csv. it gets here empty
-        #     pd.DataFrame({'id;p;aic;bic;sic;hic;coefficients;PATH_MODEL;is_best':
-        #                   current_model.log}).to_csv(f"logs/po_{timestamp}_mdl-{current_model.id}.csv")
+        current_model.fit(
+            current_model.input_ts,
+            armagarch_lib,
+            current_model.p,
+            current_model.q,
+            current_model.g_p,
+            current_model.g_q,
+        )
+        logging.info(f"BEST CONFIG MODEL {current_model.id} {current_model.raw_input_path}:")
+        logging.info(f"model {current_model.id} -> aic: {best_aic:6.5f} | order: {best_order}")
+        current_model.rugarch_lib_instance = None
+        print(f"BEST CONFIG MODEL {current_model.id}:")
+        print(f"model {current_model.id} -> aic: {best_aic:6.5f} | order: {best_order}")
     else:
-        logging.critical('param_search must be provided in config.yaml. Values should be "ARMA" or "ARMA_GARCH"\n\n')
-    logging.info(f"==========\nLogging ARMAGARCH orders used to fit mdl #{name_series} {current_model.id}: {current_model.raw_input_path}")
+        raise ValueError(
+            f"Unsupported param_search={param_search_mode!r}; expected 'ARMA' or 'ARMA_GARCH'."
+        )
+
+    logging.info(
+        f"Logging ARMAGARCH orders used to fit mdl #{name_series} "
+        f"{current_model.id}: {current_model.raw_input_path}"
+    )
     logging.info(current_model.get_orders())
     logging.info(current_model.coef_names)
     logging.info(current_model.coef)
-    logging.info("==========")
-    return current_model, name_series  # name_series = f'{MODEL_DICT_NAMES}{counter}'
+    return current_model, name_series
 
 
-def fit_models(series_dict: dict(), input_data_conf: dict(), params: dict(),
-               armagarch_lib: dict(), show_plt: bool = False):
-    """
-    This function triggers the selection of the best parameters and fitting of n models
-     (one model per dataset added to the YAML config file).
-    :param series_dict - datasets as a single column DF to fit the models
-    :param armagarch_lib: library name and environment paths to load an R library for ARMA-GARCH
-    :param input_data_conf - dictionary from YAML with input datasets-related configuration
-    :param params: YAML dict with model params
-    :param plot - plot model?
-    :return list of fitted models
-    """
-    # Fit models in parallel
-    logging.info('Fitting models...')
-    n_threads = 4
-    pool = gutils.MyPool(n_threads)  # multiprocessing.Pool(processes=len(input_data_conf['files']))
-    mapped = pool.map(partial(fit_model, show_plt, params, armagarch_lib), series_dict.items())
-    logging.info('End models...')
-    return dict(map(reversed, tuple(mapped)))
+def fit_models(
+    series_dict: dict[str, Model],
+    input_data_conf: dict[str, Any],
+    params: dict[str, Any],
+    armagarch_lib: dict[str, Any],
+    show_plt: bool = False,
+) -> dict[str, Model]:
+    """Fit all regime models; runs sequentially when n_jobs=1 or preconfigured on spawn OSes."""
+    logging.info("Fitting models...")
+    items = list(series_dict.items())
+    worker_fn = partial(fit_model, show_plt, params, armagarch_lib)
+
+    all_preconf = all(
+        len(mdl.ARMAGARCH_preconf) == 5 and mdl.ARMAGARCH_preconf[0] > -1 for _, mdl in items
+    )
+    configured_jobs = params.get("n_jobs")
+    if configured_jobs is not None:
+        n_workers = max(1, min(int(configured_jobs), len(items)))
+    elif show_plt or all_preconf or len(items) <= 1:
+        # Avoid spawning nested R processes when lag orders are already preconfigured.
+        n_workers = 1
+    else:
+        n_workers = min(4, len(items))
+
+    if n_workers == 1:
+        mapped = [worker_fn(item) for item in items]
+    else:
+        with gutils.MyPool(n_workers) as pool:
+            mapped = pool.map(worker_fn, items)
+
+    logging.info("End models...")
+    return {name: mdl for mdl, name in mapped}
 
 
-def update_weights(w, switch_sharpness):
-    """
-    This function updates weights each iteration depending on the sharpness of the current switch.
-    :param w: tuple of weights
-    :param switch_sharpness: speed of changes
-    :return: tuple of weights updated.
-    """
+def update_weights(w: tuple[float, float], switch_sharpness: float) -> tuple[float, float]:
+    """Step transition weights (old_weight, new_weight) by switch_sharpness within [0, 1]."""
     min_sp = 0.0002
     if switch_sharpness < min_sp:
-        print(f'Minimum switch abrupcy is {min_sp}, so this is the value being used. ')
+        print(f"Minimum switch abrupcy is {min_sp}, so this is the value being used. ")
         switch_sharpness = min_sp
-    # else:
-    #     print(f'switch_sharpness is {switch_sharpness}')
-    incr = switch_sharpness
-    w = (w[0] - incr, w[1] + incr)
 
-    # see for reference get_weight and reset_weights.
-    w = (0 if w[0] <= 0 else w[0], 1 if w[1] >= 1 else w[1])  # deal with numbers out of range
-    return w
+    w_old = w[0] - switch_sharpness
+    w_new = w[1] + switch_sharpness
+    return (0 if w_old <= 0 else w_old, 1 if w_new >= 1 else w_new)
 
 
-def reset_weights():
-    """
-    This function init weights (or different, depending of gradual or abrupt drifts)
-    :return default/initial weight.
-    """
-    w = (1, 0)  # Initialize
-    return w
+def reset_weights() -> tuple[int, int]:
+    """Return initial regime blend weights (1, 0)."""
+    return (1, 0)
 
 
-def get_event_dict(counter, current_model, new_model, new_switch_type, switch_type, tool_params, w):
-    return {'n_row': counter,
-            'new_switch': new_switch_type.name,
-            'cur_switch': switch_type.name if switch_type.name != 'PREDEFINED'
-            else '_'.join([switch_type.name, str(int(100/(round(tool_params['defined_drift_sharpness'], 3)*100)))]),
-            'weights': w,
-            'current_model_id': current_model.id,  # Add p,o,q to this?
-            'new_model_id': -1 if new_model is None else new_model.id}
+def _sigmoid_weights(w_old: float) -> tuple[float, float]:
+    lut = gutils._SIGMOID_LUT
+    idx = min(max(int(w_old * 100), 0), len(lut) - 1)
+    sw_old = float(lut[idx])
+    return (sw_old, 1.0 - sw_old)
 
 
-def random_switch(switch_prob: float, abrupt_prob: float):
-    """
-    This function flips coins and return if a drift should be triggered and its type.
-    :param switch_prob
-    :param abrupt_prob
-    :return switch event that takes in place. integer represented by an enum.
-    """
+def get_event_dict(
+    counter: int,
+    current_model: Model,
+    new_model: Model | None,
+    new_switch_type: Switch,
+    switch_type: Switch,
+    tool_params: dict[str, Any],
+    w: tuple[float, float],
+) -> dict[str, Any]:
+    if switch_type is not Switch.PREDEFINED:
+        cur_switch_label = switch_type.name
+    else:
+        sharpness = float(tool_params["defined_drift_sharpness"])
+        rounded = round(sharpness, 3)
+        denom = rounded * 100.0 if rounded > 0.0 else sharpness * 100.0
+        cur_switch_label = f"{switch_type.name}_{int(100.0 / denom)}"
+
+    return {
+        "n_row": counter,
+        "new_switch": new_switch_type.name,
+        "cur_switch": cur_switch_label,
+        "weights": w,
+        "current_model_id": current_model.id,
+        "new_model_id": -1 if new_model is None else new_model.id,
+    }
+
+
+def random_switch(switch_prob: float, abrupt_prob: float) -> Switch:
+    """Sample whether a regime switch begins at this step and whether it is abrupt or gradual."""
     if random.random() < switch_prob:
-        # Switch ?
-        if random.random() < abrupt_prob:
-            return Switch.ABRUPT
-        else:
-            return Switch.GRADUAL
-    else:
-        # Otherwise
-        return Switch.NONE
+        return Switch.ABRUPT if random.random() < abrupt_prob else Switch.GRADUAL
+    return Switch.NONE
 
 
-def start_switch(counter, conf):
-    """
-    This function manages the decision of switching from one model to another.
-    """
-    conf['defined_drift_sharpness'] = None
+def start_switch(
+    counter: int,
+    conf: dict[str, Any],
+) -> tuple[Switch, Sequence[float | None], dict[str, Any], int | None]:
+    """Determine whether a scheduled or random regime transition starts at iteration counter."""
+    conf["defined_drift_sharpness"] = None
 
-    if conf['use_transition_map']:
-        # Set no-switch by default
-        switch_shp = (conf['gradual_drift_sharpness'], conf['abrupt_drift_sharpness'], conf['defined_drift_sharpness'])
-        new_switch_type, switch_shp, conf, switch_to = Switch.NONE, switch_shp, conf, None
-
-        for (it, length, to_mdl) in conf['transition_map']:
+    if conf["use_transition_map"]:
+        switch_shp = (
+            conf["gradual_drift_sharpness"],
+            conf["abrupt_drift_sharpness"],
+            conf["defined_drift_sharpness"],
+        )
+        for it, length, to_mdl in conf["transition_map"]:
             if counter == it:
-                new_switch_type = Switch.PREDEFINED
-                conf['defined_drift_sharpness'] = 100.0 / float(length + 1) / 100.0
-                switch_shp = (conf['gradual_drift_sharpness'], conf['abrupt_drift_sharpness'],
-                              conf['defined_drift_sharpness'])
-                switch_to = to_mdl
-                return new_switch_type, switch_shp, conf, switch_to
+                conf["defined_drift_sharpness"] = 100.0 / float(length + 1) / 100.0
+                switch_shp = (
+                    conf["gradual_drift_sharpness"],
+                    conf["abrupt_drift_sharpness"],
+                    conf["defined_drift_sharpness"],
+                )
+                return Switch.PREDEFINED, switch_shp, conf, int(to_mdl)
+            if counter < it:
+                return Switch.NONE, switch_shp, conf, None
+        return Switch.NONE, switch_shp, conf, None
 
-            elif counter < it:
-                return new_switch_type, switch_shp, conf, switch_to
-    else:
-        # No new switch if there is one already in progress
-        new_switch_type = random_switch(conf['switching_probability'], conf['abrupt_drift_prob'])
-
-    switch_shp = [conf['gradual_drift_sharpness'], conf['abrupt_drift_sharpness'], conf['defined_drift_sharpness']]
-    return new_switch_type, switch_shp, conf, None
-
-
-def get_new_model(current_id: int, config: dict()):
-    """
-    This function picks a new model based in their probability to be selected (equal for all by now).
-    :param current_id - so there is an actual drift and the id is not repeated.
-    :param config - for probabilities
-    :return new model id
-    """
-    # NOT TO BE DEVELOPED (YET)
-    # Just here in the case of having different probabilities of transitioning per series.
-    # for i in range(len(config)):
-    # for i in range(len(config)):
-    #     config[i][1]  # TOD: ENUMERATOR SO TRANSITION_PROBABILITIES_POS == 1
-    new_model_id = random.randrange(1, len(config)+1)
-    return get_new_model(current_id, config) if current_id == new_model_id else new_model_id
+    new_switch_type = random_switch(conf["switching_probability"], conf["abrupt_drift_prob"])
+    switch_shp_list = [
+        conf["gradual_drift_sharpness"],
+        conf["abrupt_drift_sharpness"],
+        conf["defined_drift_sharpness"],
+    ]
+    return new_switch_type, switch_shp_list, conf, None
 
 
-def switching_process(tool_params: dict(), models: dict(), data_config: dict(), armagarch_lib, show_plt: bool):
-    """
-    This function computes transitions between time series and returns the resulting time series.
-    :param tool_params: info regarding to stitches from yaml file
-    :param models: fitted models
-    :param data_config: datasets info from yaml file
-    :param show_plt: plot resulting ts?
-    :param armagarch_lib: TSpackage for R library to use
-    :return: ts - series generated
-    :rerurn: rc - dataframe of events (switches flagged, models used and weights)
-    """
-    # Init params
+def get_new_model(current_id: int, config: Sequence[Any]) -> int:
+    """Draw a target regime ID uniformly at random excluding current_id."""
+    if len(config) < 2:
+        raise ValueError("At least two regime models are required to switch regimes.")
+    while True:
+        new_model_id = random.randrange(1, len(config) + 1)
+        if new_model_id != current_id:
+            return new_model_id
+
+
+def get_next_switch(it_counter: int, tool_params: dict[str, Any]) -> int:
+    """Return the next transition iteration strictly after it_counter, or -1 if none remain."""
+    for it_sw, _, _ in tool_params["transition_map"]:
+        if it_counter < it_sw:
+            return int(it_sw)
+    return -1
+
+
+def switching_process(
+    tool_params: dict[str, Any],
+    models: dict[str, Model],
+    data_config: dict[str, Any],
+    armagarch_lib: dict[str, Any],
+    show_plt: bool,
+    seed: int | None = None,
+    log_dir: str | os.PathLike[str] = "logs",
+) -> tuple[pd.Series, pd.DataFrame]:
+    """Simulate a regime-switching return series and its transition event log."""
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
+        if any(mdl.ARMAGARCHfitted is not None for mdl in models.values()):
+            set_r_seed(seed)
+
     switch_type = Switch.NONE
-    no_switch = Switch.NONE, None, tool_params, None
-    use_sig_w = tool_params['w_func'] == 'sig'
+    no_switch = (Switch.NONE, None, tool_params, None)
+    use_sig_w = tool_params["w_func"] == "sig"
 
-    # Start with model A as initial model
-    current_model = models[f'{MODEL_DICT_NAMES}{1}']  # first model -> current_model = A (randomly chosen)
-    new_model = None
+    current_model = models[f"{MODEL_DICT_NAMES}1"]
+    new_model: Model | None = None
 
-    # Initialize main series
-    ts = list()  # rec_ts = list()
-    rc = list()
-    w = reset_weights()  # tuple (current, new) of model weights.
-    sig_w = reset_weights()
+    ts: list[float] = []
+    rc: list[dict[str, Any]] = []
+    w: tuple[float, float] = reset_weights()
+    sig_w: tuple[float, float] = reset_weights()
     state_counter = 0
+    switch_shp: Sequence[float | None] = (
+        tool_params["gradual_drift_sharpness"],
+        tool_params["abrupt_drift_sharpness"],
+        None,
+    )
 
-    logging.info('Start of the context-switching generative process:')
-    it_counter = aux_current_it_counter = 0
-    while it_counter < tool_params['periods']:
-        # print(it_counter)
-        # print(f'IT COUNTER IS: {it_counter} periods: {tool_params["periods"]}')
-        # 1 Start forecasting in 1 step horizons using the current model
+    run_ts = _current_timestamp()
+    log_dir_path = Path(log_dir)
+
+    logging.info("Start of the context-switching generative process:")
+    it_counter = 0
+    aux_current_it_counter = 0
+    periods = int(tool_params["periods"])
+
+    while it_counter < periods:
         n_steps = 1
-        new_switch_type, new_switch_shp, tool_params, switch_to = no_switch \
-            if (0 < w[1] < 1 or state_counter <= tool_params['min_model_len']) \
-            else start_switch(it_counter, tool_params)
+        if 0.0 < w[1] < 1.0 or state_counter <= tool_params["min_model_len"]:
+            new_switch_type, new_switch_shp, tool_params, switch_to = no_switch
+        else:
+            new_switch_type, new_switch_shp, tool_params, switch_to = start_switch(
+                it_counter,
+                tool_params,
+            )
 
-        # using transitions map and not during drift, n_steps = 'steps till next drift'
-        # print(f'TMAP: {tool_params["use_transition_map"]}  w:'
-        #       f'{w[0]} '
-        #       f'IT_COUNTER: {it_counter}')
-        # print(w[0])
-
-        if (tool_params['use_transition_map']) & (w[0] == 1) & (new_switch_type.value < 0):
-            # andres: This last condition below shouldn't be in place,
-            # but it helps controlling the first model from over predicting and
-            # therefore control the obtained results through the whole execution.
-            # & (it_counter >= max(current_model.get_lags())):
+        if tool_params["use_transition_map"] and w[0] == 1 and new_switch_type.value < 0:
             next_drift = get_next_switch(it_counter, tool_params)
-            next_fcst_horizon = next_drift if it_counter < next_drift else tool_params['periods']
+            next_fcst_horizon = next_drift if 0 <= it_counter < next_drift else periods
             if it_counter < next_fcst_horizon:
                 n_steps = next_fcst_horizon - it_counter
                 it_counter = next_fcst_horizon - 1
                 state_counter = next_fcst_horizon - 1
 
-        # print(f'N_STEPS: {n_steps}  IT_COUNTER: {it_counter}')
-        # print(it_counter)
-        # print(w[0])
-        old_model_forecast = current_model.forecast(list(current_model.input_ts)
-                                                    # Before the time series cover the minimum length of the
-                                                    # time series, the model simulates  over it's input series
-                                                    if aux_current_it_counter >= (max(current_model.get_lags()) + 1)
-                                                    else list(current_model.input_ts),
-                                                    armagarch_lib,
-                                                    tool_params['roll_window_size'],
-                                                    n_steps)  # *  current_model.multiplier
+        # Preserves original ProteuS stationary conditioning on the active regime's input_ts
+        # so multi-step stationary blocks do not drift away through recursive self-feeding.
+        old_model_forecast = current_model.forecast(
+            list(current_model.input_ts),
+            armagarch_lib,
+            tool_params["roll_window_size"],
+            n_steps,
+        )
 
-        # 2 In case of switch, select a new model and reset weights: (1.0, 0.0) at the start (no changes) by default.
-        if new_switch_type.value >= 0:
-            # logging.info(f'There is a {new_switch_type.name} switch.')
-            # print(f'There is a {new_switch_type.name} switch.')
-            switch_type, switch_shp = new_switch_type, new_switch_shp
-            # print(f'switch sharpness: {switch_shp}')
-            # 'switch_to' is only used if transition_maps are enabled.
-            new_mdl_number = get_new_model(current_model.id, data_config["files"]) if switch_to is None else switch_to
-            new_model = models[f'{MODEL_DICT_NAMES}{new_mdl_number}']
-            # print(f'switch_type.value: {switch_type.value}')
+        if new_switch_type.value >= 0 and new_switch_shp is not None:
+            switch_type = new_switch_type
+            switch_shp = new_switch_shp
+            new_mdl_number = (
+                get_new_model(current_model.id, data_config["files"])
+                if switch_to is None
+                else switch_to
+            )
+            new_model = models[f"{MODEL_DICT_NAMES}{new_mdl_number}"]
 
-            w = update_weights(w=reset_weights(), switch_sharpness=switch_shp[switch_type.value])
-            sig_w = (gutils.get_sigmoid()[int(w[0]*100)], 1 - gutils.get_sigmoid()[int(w[0]*100)])  # kernel to sig func
+            sharpness_val = float(switch_shp[switch_type.value])
+            w = update_weights(w=reset_weights(), switch_sharpness=sharpness_val)
+            sig_w = _sigmoid_weights(w[0])
 
-        # 3 Log switches and events
-        rc.append(get_event_dict(aux_current_it_counter, current_model, new_model,
-                                 new_switch_type, switch_type, tool_params,
-                                 sig_w if use_sig_w else w))
-        assert (sig_w[0] + sig_w[1] if use_sig_w else w[0] + w[1]) == 1
+        active_weights = sig_w if use_sig_w else w
+        rc.append(
+            get_event_dict(
+                aux_current_it_counter,
+                current_model,
+                new_model,
+                new_switch_type,
+                switch_type,
+                tool_params,
+                active_weights,
+            )
+        )
+        assert np.isclose(active_weights[0] + active_weights[1], 1.0)
 
-        # 4 if it's switching (started now or in other iteration), then forecast with new model and get weighted average
-        if 0 < w[1] < 1:
-            # print('Update weights:')
-            # Forecast and expand current series (current model is the old one, this becomes current when weight == 1)
-            new_model_forecast = new_model.forecast(list(new_model.input_ts)
-                                                        if aux_current_it_counter < max(new_model.get_lags())
-                                                        else list(ts),
-                                                    armagarch_lib,
-                                                    tool_params['roll_window_size'])  # * new_model.multiplier
+        if 0.0 < w[1] < 1.0 and new_model is not None:
+            prereturns_source = (
+                list(new_model.input_ts)
+                if aux_current_it_counter < max(new_model.get_lags())
+                else list(ts)
+            )
+            new_model_forecast = new_model.forecast(
+                prereturns_source,
+                armagarch_lib,
+                tool_params["roll_window_size"],
+            )
 
-            assert len(old_model_forecast) == 1 & len(new_model_forecast) == 1, \
-                'Lenght of forec' \
-                'asts shouldn\'t be greater than 1 during a switch'
-            ts.append(old_model_forecast[0] * (sig_w[0] if use_sig_w else w[0]) +
-                      new_model_forecast[0] * (sig_w[1] if use_sig_w else w[1]))
-            # ts.append(np.mean([old_model_forecast[0] * (sig_w[0] if use_sig_w else w[0]),
-            #                   new_model_forecast[0] * (sig_w[1] if use_sig_w else w[1])]))
+            assert len(old_model_forecast) == 1 and len(new_model_forecast) == 1, (
+                "Forecast length must be 1 during an active regime transition."
+            )
+            blend_w = sig_w if use_sig_w else w
+            ts.append(old_model_forecast[0] * blend_w[0] + new_model_forecast[0] * blend_w[1])
 
-            w = update_weights(w, switch_shp[switch_type.value])
-            sig_w = (gutils.get_sigmoid()[int(w[0]*100)], 1 - gutils.get_sigmoid()[int(w[0]*100)])  # kernel to sig func
-            # print(sig_w)
+            w = update_weights(w, float(switch_shp[switch_type.value]))
+            sig_w = _sigmoid_weights(w[0])
 
             if w[1] == 1:
                 current_model = new_model
                 new_model = None
-                state_counter = 0  # reset of counter for duration of model
+                state_counter = 0
                 w = reset_weights()
                 sig_w = reset_weights()
                 switch_type = Switch.NONE
 
-                # ####################
-                # Export current state
-                # ####################
+                log_dir_path.mkdir(parents=True, exist_ok=True)
                 tsa = pd.DataFrame(ts)
                 tsa.plot()
-                # plt.show()
-                plt.savefig(f"logs/output_ret_{timestamp}.png")
+                plt.savefig(log_dir_path / f"output_ret_{run_ts}.png")
                 plt.close()
                 rec_tsa = gutils.reconstruct(tsa, init_val=140)
                 rec_tsa.plot()
-                # plt.show()
-                plt.savefig(f"logs/output_price_{timestamp}.png")
+                plt.savefig(log_dir_path / f"output_price_{run_ts}.png")
                 plt.close()
-                # tsa.(f"logs/output_{timestamp}.csv")
-                # print('End of stich')
-                # ####################
-
-        # 5. Otherwise, use the current forecast
         else:
-            i = 1
-            for om_fcst_pos in (old_model_forecast * current_model.multiplier):
-                ts.append(om_fcst_pos)
-                if i < len(old_model_forecast):  # not logging last pos as it gets logged after this (to avoid logging repeated values)
-                    logging.info(f':{om_fcst_pos}')
-                i += 1
-                # print(om_fcst_pos)
-        # if len(ts) % 100 == 0:
-        # print(f'len {len(ts)}:: {ts[-1]}')
-        state_counter = state_counter + 1
-        it_counter = it_counter + 1
-        aux_current_it_counter = it_counter
-        logging.info(f'Period {it_counter}:{ts[-1]}')
-        # print(f'Period {it_counter}: {ts[-1]}')
+            scaled_forecast = old_model_forecast * current_model.multiplier
+            for idx, om_fcst_pos in enumerate(scaled_forecast, start=1):
+                ts.append(float(om_fcst_pos))
+                if idx < len(old_model_forecast):
+                    logging.info(f":{om_fcst_pos}")
 
-    # 4 Plot simulations
+        state_counter += 1
+        it_counter += 1
+        aux_current_it_counter = it_counter
+        logging.info(f"Period {it_counter}:{ts[-1]}")
+
     if show_plt:
         gutils.plot_results(ts)
 
-    return pd.Series(ts),  pd.DataFrame(rc)
+    return pd.Series(ts), pd.DataFrame(rc)
 
 
-def get_next_switch(it_counter, tool_params):
-    """ This function receives a transition map in ascending order and returns the next switch
-    :param it_counter: current iteration
-    :param tool_params: dictionary that contains the transition map"""
-    next_drift = -1
-    for it_sw, len_sw, _ in tool_params['transition_map']:
-        if it_counter < it_sw:
-            return it_sw
-    return next_drift
+def prepare_and_export(
+    global_params: dict[str, Any],
+    output_format: dict[str, Any],
+    rc: pd.DataFrame,
+    ts: pd.Series,
+    reconstruction_price: float,
+    export_timestamp: int | str | None = None,
+) -> Path:
+    """Reconstruct price series, inject pre/post Gaussian and SNR noise, and export CSV."""
+    logging.info("Reconstructing prices and adding noise...")
+    rc = rc.copy()
+    rc["ret_ts"] = ts.to_numpy() if isinstance(ts, pd.Series) else ts
+
+    noise_level = float(global_params["white_noise_level"])
+    ts_gn_pre, ts_snr_pre = gutils.add_noise(noise_level, list(rc["ret_ts"]))
+
+    rc["ts"] = gutils.reconstruct(ts, init_val=reconstruction_price)
+    rc["ts_n1_pre"] = gutils.reconstruct(ts_gn_pre, init_val=reconstruction_price)
+    rc["ts_n2_pre"] = gutils.reconstruct(ts_snr_pre, init_val=reconstruction_price)
+
+    ts_gn_post, ts_snr_post = gutils.add_noise(noise_level, list(rc["ts"]))
+    rc["ts_n1_post"] = ts_gn_post
+    rc["ts_n2_post"] = ts_snr_post
+
+    out_dir = Path(str(output_format["path"]).replace("\\", "/"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    suffix = _current_timestamp() if export_timestamp is None else export_timestamp
+    out_path = out_dir / f"{output_format['ts_name']}{suffix}.csv"
+    rc[output_format["cols"]].to_csv(out_path, index=False)
+    return out_path
 
 
-def prepare_and_export(global_params, output_format, rc, ts, reconstruction_price):
-    """
-        This function reconstruct prices, adds noise and and exports a csv
-        :param global_params: config params
-        :param output_format: info about file to be exported
-        :param rc: registered events
-        :param ts: time series generated
-        :param reconstruction_price: price for reconstruction
-        :return:
-    """
-    logging.info('Reconstructing prices and adding noise...')
-    rc['ret_ts'] = ts
-
-    # 5.1 noise over returns
-    ts_gn, ts_snr = gutils.add_noise(global_params['white_noise_level'], list(rc['ret_ts']))
-
-    # 5.2 reconstruction
-    rc['ts'] = gutils.reconstruct(ts, init_val=reconstruction_price)
-    # rc['ts_mult'] = gutils.reconstruct(ts * 5, init_val=reconstruction_price)
-    # Gaussian noise & reconstruct
-    rc['ts_n1_pre'] = gutils.reconstruct(ts_gn, init_val=reconstruction_price)
-    # SNR and White Gaussian Noise & reconstruct
-    rc['ts_n2_pre'] = gutils.reconstruct(ts_snr, init_val=reconstruction_price)
-
-    # 5.3 noise post-reconstruction (over prices)
-    ts_gn, ts_snr = gutils.add_noise(global_params['white_noise_level'], list(rc['ts']))
-    rc['ts_n1_post'] = ts_gn  # Gaussian noise
-    rc['ts_n2_post'] = ts_snr  # SNR and White Gaussian Noise
-
-    # 6 Final simulation (TS created) and a log of the regime changes (RC) to CSV files
-    rc[output_format['cols']].to_csv(os.sep.join([output_format['path'],
-                                                  output_format['ts_name'] + str(timestamp) + '.csv']),
-                                     index=False)
+prepare_and_export_2 = prepare_and_export
 
 
-def prepare_and_export_2(global_params, output_format, rc, ts, reconstruction_price):
-    """
-    This function reconstruct prices, adds noise and and exports a csv
-    :param global_params: config params
-    :param output_format: info about file to be exported
-    :param rc: registered events
-    :param ts: time series generated
-    :param reconstruction_price: price for reconstruction
-    :return:
-    """
-    logging.info('Reconstructing prices and adding noise...')
-    rc['ret_ts'] = ts
+def compute(
+    config_path: str | os.PathLike[str] = "config.yaml",
+    seed: int | None = None,
+) -> list[Path]:
+    """Fit configured regime models and generate the requested number of simulated streams."""
+    if timestamp is None:
+        set_globals()
 
-    # 5.1 noise over returns
-    ts_gn, ts_snr = gutils.add_noise(global_params['white_noise_level'], list(rc['ret_ts']))
+    input_data_config, global_params, output_format, armagarch_lib, plt_flag = parse_yaml(
+        config_path=config_path
+    )
+    effective_seed = seed if seed is not None else global_params.get("seed")
 
-    # 5.2 reconstruction
-    rc['ts'] = gutils.reconstruct(ts, init_val=reconstruction_price)
+    models_dict = fit_models(
+        series_dict=instantiate_models(
+            input_data_config=input_data_config,
+            show_plt=plt_flag,
+            n_jobs=global_params.get("n_jobs"),
+        ),
+        input_data_conf=input_data_config,
+        params=global_params,
+        armagarch_lib=armagarch_lib,
+        show_plt=plt_flag,
+    )
 
-    # Gaussian noise & reconstruct
-    rc['ts_n1_pre'] = gutils.reconstruct(ts_gn, init_val=reconstruction_price)
-    # SNR and White Gaussian Noise & reconstruct
-    rc['ts_n2_pre'] = gutils.reconstruct(ts_snr, init_val=reconstruction_price)
-
-    # 5.3 noise post-reconstruction (over prices)
-    ts_gn, ts_snr = gutils.add_noise(global_params['white_noise_level'], list(rc['ts']))
-    rc['ts_n1_post'] = ts_gn  # Gaussian noise
-    rc['ts_n2_post'] = ts_snr  # SNR and White Gaussian Noise
-
-    # 6 Final simulation (TS created) and a log of the regime changes (RC) to CSV files
-    rc[output_format['cols']].to_csv(os.sep.join([output_format['path'],
-                                                  output_format['ts_name'] + str(timestamp) + '.csv']),
-                                     index=False)
-
-
-def compute():
-    """
-    This function coordinates the whole process.
-    1. It loads examples series and pre-train ad many models as series received.
-    2. It triggers the switching and generation process and plots the resulting series.
-    3. It adds white and gaussian noise.
-    4. It exports the resulting time series without and with noise, and the events/switches to a CSV.
-    """
-    # 0 Read from YAML file
-    input_data_config, global_params, output_format, armagarch_lib, plt_flag = parse_yaml()
-
-    # 1 Get dict of series and their probabilities calling instantiate_models.
-    #   The objects in this dictionary contain series of returns on log scale.
-    # 2 Then, pre-train GARCH models by looking at different series
-    models_dict = fit_models(series_dict=instantiate_models(input_data_config=input_data_config, show_plt=plt_flag),
-                             input_data_conf=input_data_config,
-                             params=global_params, armagarch_lib=armagarch_lib, show_plt=plt_flag)
-
-    # Generate n sets with the models trained
+    exported_files: list[Path] = []
     initial_log = log_filename
-    for it in range(global_params['simulations']):
-        try:
-            # Logger
-            print(f'[START] - Iteration - {it} - for output_{timestamp}.log')
-            logging.info(f'Iteration {it} - Fitting and config in initial log: {initial_log}')
-            # 3 Once the models are pre-train, these are used for simulating the final series.
-            # At every switch, the model that generates the final time series will be different.
-            ts, rc = switching_process(tool_params=global_params, models=models_dict,
-                                       data_config=input_data_config, armagarch_lib=armagarch_lib, show_plt=plt_flag)
+    n_simulations = int(global_params["simulations"])
 
-            # 4 Plot simulations
+    for it in range(n_simulations):
+        iter_seed = None if effective_seed is None else int(effective_seed) + it
+        try:
+            print(f"[START] - Iteration - {it} - for output_{_current_timestamp()}.log")
+            logging.info(f"Iteration {it} - Fitting and config in initial log: {initial_log}")
+            ts, rc = switching_process(
+                tool_params=global_params,
+                models=models_dict,
+                data_config=input_data_config,
+                armagarch_lib=armagarch_lib,
+                show_plt=plt_flag,
+                seed=iter_seed,
+            )
+
             if plt_flag:
                 gutils.plot_results(ts)
 
-            # 5 Add noise (gaussian noise and SNR) pre-reconstruction, reconstruct prices and add noise post-reconstruction
-            # 6 and export
-            rc.index = rc['n_row'].astype(int)
-            rc = rc.reindex(range(global_params['periods'])).ffill()
-            rc['n_row'] = np.arange(len(rc))
-            # pc = rc.copy()
-            # pc['ret_ts'] = ts
-            # pc.to_csv(os.sep.join([output_format['path'], output_format['ts_name'] + str(int(time.time())) + '.csv']),
-            #           index=False)
-            # 6 Final simulation (TS created) and a log of the regime changes (RC) to CSV files
-            prepare_and_export(global_params, output_format, rc, ts,
-                               reconstruction_price=models_dict['fitted_1'].rec_price)
-            print(f'[SUCCESS] Iteration - {it} - for output_{timestamp}.log')
+            rc.index = rc["n_row"].astype(int)
+            rc = rc.reindex(range(int(global_params["periods"]))).ffill()
+            rc["n_row"] = np.arange(len(rc))
 
-        except Exception as e:
-            print(f'[CRASHED] - Iteration - {it} - for output_{timestamp}.log')
-            print(e)
+            out_csv = prepare_and_export(
+                global_params,
+                output_format,
+                rc,
+                ts,
+                reconstruction_price=models_dict[f"{MODEL_DICT_NAMES}1"].rec_price,
+            )
+            exported_files.append(out_csv)
+            print(f"[SUCCESS] Iteration - {it} - for output_{_current_timestamp()}.log")
+        except Exception as exc:
+            print(f"[CRASHED] - Iteration - {it} - for output_{_current_timestamp()}.log")
+            print(exc)
 
-        set_globals()  # create new logs
+        set_globals()
 
-
-def reconstruct(filename: str):
-    import os
-
-    # Read YAML file
-    with open("config.yaml", 'r') as stream:
-        config = yaml.safe_load(stream)
-        input_data_config = config['input']
-        global_params = config['params']
-        out_format = config['output']
-        armagarch_lib = {'lib': 'rugarch', 'env': config['env']['r_libs_path']}
-
-    df = pd.read_csv(os.sep.join([out_format['path'], filename]))
-    # models_dict['fitted_1']  # -> 227.52
-    # models_dict['fitted_2']  # -> 10850.26
-    # models_dict['fitted_3']  # -> 0.3199
-    # models_dict['fitted_4']  # -> 164.91
-    prepare_and_export_2(global_params, out_format, rc=df, ts=df.ret_ts, reconstruction_price=227.52)
+    return exported_files
 
 
-def set_globals():
+def reconstruct(
+    filename: str,
+    config_path: str | os.PathLike[str] = "config.yaml",
+    reconstruction_price: float = 227.52,
+) -> Path:
+    """Re-reconstruct prices and noise columns from an exported CSV containing ret_ts."""
+    _, global_params, out_format, _, _ = parse_yaml(config_path=config_path)
+    out_dir = Path(str(out_format["path"]).replace("\\", "/"))
+    df = pd.read_csv(out_dir / filename)
+    return prepare_and_export(
+        global_params,
+        out_format,
+        rc=df,
+        ts=df["ret_ts"],
+        reconstruction_price=reconstruction_price,
+    )
+
+
+def set_globals(log_dir: str | os.PathLike[str] = "logs") -> None:
+    """Rotate the root file logger to a fresh UTC timestamped log file."""
     global timestamp, log_filename, file_handler
     timestamp = calendar.timegm(time.gmtime())
-    log_filename = f"logs/output_{timestamp}.log"
-    os.makedirs(os.path.dirname(log_filename), exist_ok=True)
-    logging.basicConfig(filename=log_filename, filemode='w', level=logging.INFO)
-    file_handler = logging.FileHandler(log_filename, mode="w", encoding=None, delay=False)
+    log_dir_path = Path(log_dir)
+    log_dir_path.mkdir(parents=True, exist_ok=True)
+    log_filename = str(log_dir_path / f"output_{timestamp}.log")
 
-    # Remove current handler and replace
-    log = logging.getLogger()  # root logger
-    for hdlr in log.handlers[:]:  # remove all old handlers
-        log.removeHandler(hdlr)
-    log.addHandler(file_handler)      # set the new handler
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    for hdlr in root_logger.handlers[:]:
+        root_logger.removeHandler(hdlr)
+        hdlr.close()
+
+    file_handler = logging.FileHandler(log_filename, mode="w", encoding="utf-8", delay=False)
+    root_logger.addHandler(file_handler)
 
 
-if __name__ == '__main__':
-    timestamp = calendar.timegm(time.gmtime())
-    log_filename = f"logs/output_{timestamp}.log"
-    os.makedirs(os.path.dirname(log_filename), exist_ok=True)
-    logging.basicConfig(filename=log_filename, filemode='w', level=logging.INFO)
-    file_handler = logging.FileHandler(log_filename, mode="w", encoding=None, delay=False)
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="ProteuS: semi-synthetic regime-switching financial time-series generator."
+    )
+    parser.add_argument(
+        "-c",
+        "--config",
+        default="config.yaml",
+        help="Path to the YAML configuration file (default: config.yaml).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional integer seed for reproducible Python, NumPy, and R simulations.",
+    )
+    args = parser.parse_args(argv)
 
-    compute()
+    set_globals()
+    compute(config_path=args.config, seed=args.seed)
+    return 0
 
-    # it = 0
-    # for it in range(2000):
-    #     try:
-    #         # Logger
-    #         timestamp = calendar.timegm(time.gmtime())
-    #         log_filename = f"logs/output_{timestamp}.log"
-    #         os.makedirs(os.path.dirname(log_filename), exist_ok=True)
-    #         logging.basicConfig(filename=log_filename, filemode='w', level=logging.INFO)
-    #         file_handler = logging.FileHandler(log_filename, mode="w", encoding=None, delay=False)
-    #
-    #         compute()
-    #         print(f'Iteration - {it} - for output_{timestamp}.log - finished')
-    #         # reconstruct(filename='timeseries_created_1574036675.csv')
-    #     except:
-    #         print(f'Iteration - {it} - for output_{timestamp}.log - crashed')
-    #
+
+if __name__ == "__main__":
+    raise SystemExit(main())
