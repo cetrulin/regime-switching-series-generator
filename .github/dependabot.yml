@@ -9,6 +9,11 @@ updates:
       python-dependencies:
         patterns:
           - "*"
+    # rpy2 >= 3.6.0 requires R >= 4.5.0 (R_getVar C symbol) and breaks R 4.0-4.4
+    ignore:
+      - dependency-name: "rpy2"
+        versions:
+          - ">= 3.6.0"
 
   - package-ecosystem: "github-actions"
     directory: "/"
