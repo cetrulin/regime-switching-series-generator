@@ -8,7 +8,7 @@ ProteuS generates semi-synthetic financial time series with known ground-truth r
 ## Requirements
 
 - **Python 3.10+**
-- **R 4.0+** with the [`rugarch`](https://cran.r-project.org/package=rugarch) package installed (`install.packages("rugarch")`)
+- **R 4.0+** with the [`rugarch`](https://cran.r-project.org/package=rugarch) package installed (`install.packages("rugarch")`). Note that `rpy2` is pinned to `>=3.5.16,<3.6.0` for compatibility with R 4.0 to 4.4 (`rpy2 >= 3.6` requires C API symbol `R_getVar` from R 4.5+).
 
 Install the Python dependencies:
 
@@ -59,10 +59,16 @@ ruff check src tests && ruff format --check src tests
 pytest
 ```
 
+## Reproducibility Notes
+
+- Release [`v1.0.0`](https://github.com/cetrulin/regime-switching-series-generator/releases/tag/v1.0.0) preserves the unmodified 2025 reference codebase accompanying `arXiv:2509.11844`, and [`v0.1.0-archive`](https://github.com/cetrulin/regime-switching-series-generator/releases/tag/v0.1.0-archive) preserves the 2021 PhD thesis notebooks and indicator-selection scripts.
+- On the same R and `rugarch` runtime with fixed seeds (`--seed`), the modernized codebase produces bit-exact fitted coefficients, transition metadata, reconstructed prices, and noise series compared with `v1.0.0`, including across all four ETF regimes configured in `config.yaml` (`[3, 0, 25, 4, 4]`, `[12, 0, 1, 1, 5]`, `[9, 0, 5, 1, 4]`, and `[21, 0, 2, 1, 1]`).
+- For higher-order GARCH specifications (`garch_p > 1` or `garch_q > 1`), variance stationarity is now checked on the named `omega`, `sum(alpha*)`, and `sum(beta*)` parameters (`omega > 0`, `sum(alpha) + sum(beta) < 1`) rather than `v1.0.0`'s fixed `coef[-5:-2]` positions (which assumed `GARCH(1, 1)`). This does not affect the preconfigured paper orders above, and prevents false rejections or non-stationary acceptances when running automatic AIC grid search (`p = -1`).
+
 ## Citation
 
 If you use ProteuS in your research, please cite:
 
 > Andres L. Suarez-Cetrulo, Alejandro Cervantes, David Quintana. *ProteuS: A Generative Approach for Simulating Concept Drift in Financial Markets*. arXiv:2509.11844, 2025. DOI: [10.48550/arXiv.2509.11844](https://doi.org/10.48550/arXiv.2509.11844).
 
-ProteuS was originally introduced in the PhD thesis *Adaptive Algorithms For Classification On High-Frequency Data Streams: Application To Finance* (Universidad Carlos III de Madrid, 2022). See [`CITATION.cff`](CITATION.cff) for machine-readable metadata.
+ProteuS was originally introduced in the PhD thesis *Adaptive Algorithms For Classification On High-Frequency Data Streams: Application To Finance* (Universidad Carlos III de Madrid, 2022, [https://hdl.handle.net/10016/35821](https://hdl.handle.net/10016/35821)). See [`CITATION.cff`](CITATION.cff) for machine-readable metadata.
